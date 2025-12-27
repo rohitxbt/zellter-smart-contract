@@ -4,41 +4,74 @@ pragma solidity ^0.8.24;
 import {FHE, euint256, externalEuint256} from "@fhevm/solidity/lib/FHE.sol";
 import {ZamaEthereumConfig} from "@fhevm/solidity/config/ZamaConfig.sol";
 
-/// @title Zetter - A Dead Man's Switch Protocol (Hardened Version)
+/// @title Zetter - A Secure Dead Man's Switch Protocol with Hybrid Storage
+/// @notice Supports TEXT (on-chain FHE or off-chain IPFS) and FILE (off-chain IPFS only)
 contract Zetter is ZamaEthereumConfig {
     
-    // Constants for heartbeat validation
+    // ========================= 
+    // CONSTANTS
+    // ========================= 
     uint256 public constant MIN_HEARTBEAT = 1 minutes;
     uint256 public constant MAX_HEARTBEAT = 100 * 365 days; // 100 years
     
+    // ========================= 
+    // ENUMS
+    // ========================= 
+    enum PayloadType { TEXT, FILE }
+    enum StorageMode { ONCHAIN_FHE, OFFCHAIN_IPFS }
+    
+    // ========================= 
+    // STRUCTS
+    // ========================= 
     struct Vault {
-        euint256 secret;
-        uint256 heartbeat; // Duration in seconds
-        uint256 lastPing;  // Timestamp
+        address owner;
         address beneficiary;
-        bool exists;
+        uint256 heartbeat;
+        uint256 lastPing;
         bool claimed;
+        bool exists;
+        PayloadType payloadType;
+        StorageMode storageMode;
+        euint256 secret;  // Only for ONCHAIN_FHE + TEXT
+        string cid;       // Only for OFFCHAIN_IPFS
     }
 
-    // Mapping from Owner Address => Vault ID => Vault
+    struct VaultReference {
+        address owner;
+        uint256 vaultId;
+    }
+
+    // ========================= 
+    // STORAGE
+    // ========================= 
     mapping(address => mapping(uint256 => Vault)) private vaults;
-    
-    // Track number of vaults per owner
     mapping(address => uint256) public vaultCount;
+    mapping(address => VaultReference[]) private beneficiaryVaults;
     
-    // Reentrancy guard
     uint256 private locked = 1;
 
-    // Events
-    event VaultCreated(address indexed owner, uint256 indexed vaultId, address indexed beneficiary, uint256 heartbeat);
+    // ========================= 
+    // EVENTS
+    // ========================= 
+    event VaultCreated(
+        address indexed owner, 
+        uint256 indexed vaultId, 
+        address indexed beneficiary, 
+        uint256 heartbeat,
+        PayloadType payloadType,
+        StorageMode storageMode
+    );
     event Pinged(address indexed owner, uint256 indexed vaultId, uint256 timestamp);
     event Claimed(address indexed owner, uint256 indexed vaultId, address indexed beneficiary);
     event HeartbeatUpdated(address indexed owner, uint256 indexed vaultId, uint256 newHeartbeat);
-    event BeneficiaryUpdated(address indexed owner, uint256 indexed vaultId, address newBeneficiary);
+    event BeneficiaryUpdated(address indexed owner, uint256 indexed vaultId, address oldBeneficiary, address newBeneficiary);
     event SecretUpdated(address indexed owner, uint256 indexed vaultId);
+    event CIDUpdated(address indexed owner, uint256 indexed vaultId, string newCID);
     event VaultDeleted(address indexed owner, uint256 indexed vaultId);
 
-    // Errors
+    // ========================= 
+    // ERRORS
+    // ========================= 
     error VaultNotFound();
     error NotAuthorized();
     error NotClaimable();
@@ -46,7 +79,15 @@ contract Zetter is ZamaEthereumConfig {
     error AlreadyClaimed();
     error VaultStillActive();
     error ReentrancyGuard();
+    error InvalidBeneficiary();
+    error InvalidStorageMode();
+    error InvalidPayloadType();
+    error MissingFHEData();
+    error MissingCID();
 
+    // ========================= 
+    // MODIFIERS
+    // ========================= 
     modifier nonReentrant() {
         if (locked != 1) revert ReentrancyGuard();
         locked = 2;
@@ -66,45 +107,118 @@ contract Zetter is ZamaEthereumConfig {
         _;
     }
 
-    /// @notice Create a new vault with an encrypted secret.
-    /// @param _heartbeat Duration in seconds before the switch triggers (1 minute to 100 years).
-    /// @param _beneficiary The address that can claim the secret.
-    /// @param _secret The encrypted secret (input ciphertext).
-    /// @param inputProof The ZK proof for the input.
-    /// @return vaultId The ID of the created vault.
+    // ========================= 
+    // INTERNAL HELPERS
+    // ========================= 
+    function _addToBeneficiaryList(address _beneficiary, address _owner, uint256 _vaultId) internal {
+        beneficiaryVaults[_beneficiary].push(VaultReference({
+            owner: _owner,
+            vaultId: _vaultId
+        }));
+    }
+
+    function _updateBeneficiaryList(
+        address _oldBeneficiary, 
+        address _newBeneficiary, 
+        address _owner, 
+        uint256 _vaultId
+    ) internal {
+        VaultReference[] storage oldList = beneficiaryVaults[_oldBeneficiary];
+        for (uint256 i = 0; i < oldList.length; i++) {
+            if (oldList[i].owner == _owner && oldList[i].vaultId == _vaultId) {
+                oldList[i] = oldList[oldList.length - 1];
+                oldList.pop();
+                break;
+            }
+        }
+        _addToBeneficiaryList(_newBeneficiary, _owner, _vaultId);
+    }
+
+    function _removeFromBeneficiaryList(address _beneficiary, address _owner, uint256 _vaultId) internal {
+        VaultReference[] storage list = beneficiaryVaults[_beneficiary];
+        for (uint256 i = 0; i < list.length; i++) {
+            if (list[i].owner == _owner && list[i].vaultId == _vaultId) {
+                list[i] = list[list.length - 1];
+                list.pop();
+                break;
+            }
+        }
+    }
+
+    // ========================= 
+    // VAULT CREATION - FIXED VERSION
+    // ========================= 
     function createVault(
         uint256 _heartbeat,
         address _beneficiary,
+        PayloadType _payloadType,
+        StorageMode _storageMode,
         externalEuint256 _secret,
-        bytes calldata inputProof
+        bytes calldata _inputProof,
+        string calldata _cid
     ) external nonReentrant validHeartbeat(_heartbeat) returns (uint256 vaultId) {
-        require(_beneficiary != address(0), "Invalid beneficiary");
-        require(_beneficiary != msg.sender, "Cannot be own beneficiary");
-
-        euint256 encryptedSecret = FHE.fromExternal(_secret, inputProof);
         
-        // Grant access to the owner (sender)
-        FHE.allow(encryptedSecret, msg.sender);
-        FHE.allowThis(encryptedSecret);
+        // ✅ FIX 1: Validate beneficiary
+        if (_beneficiary == address(0)) revert InvalidBeneficiary();
+        if (_beneficiary == msg.sender) revert InvalidBeneficiary();
 
+        // ✅ FIX 2: STORAGE RULES ENFORCEMENT
+        if (_storageMode == StorageMode.ONCHAIN_FHE) {
+            // Only TEXT allowed on-chain
+            if (_payloadType != PayloadType.TEXT) revert InvalidPayloadType();
+            // Must provide FHE data
+            if (_inputProof.length == 0) revert MissingFHEData();
+        } else if (_storageMode == StorageMode.OFFCHAIN_IPFS) {
+            // Must provide CID for off-chain
+            if (bytes(_cid).length == 0) revert MissingCID();
+        } else {
+            revert InvalidStorageMode();
+        }
+
+        // Get vault ID
         vaultId = vaultCount[msg.sender];
         vaultCount[msg.sender]++;
 
-        vaults[msg.sender][vaultId] = Vault({
-            secret: encryptedSecret,
-            heartbeat: _heartbeat,
-            lastPing: block.timestamp,
-            beneficiary: _beneficiary,
-            exists: true,
-            claimed: false
-        });
+        // ✅ FIX 3: ACTUALLY CREATE AND STORE THE VAULT
+        Vault storage vault = vaults[msg.sender][vaultId];
+        vault.owner = msg.sender;
+        vault.beneficiary = _beneficiary;
+        vault.heartbeat = _heartbeat;
+        vault.lastPing = block.timestamp;
+        vault.claimed = false;
+        vault.exists = true;  // ← CRITICAL: Mark as exists
+        vault.payloadType = _payloadType;
+        vault.storageMode = _storageMode;
 
-        emit VaultCreated(msg.sender, vaultId, _beneficiary, _heartbeat);
+        // Handle storage based on mode
+        if (_storageMode == StorageMode.ONCHAIN_FHE) {
+            euint256 encryptedSecret = FHE.fromExternal(_secret, _inputProof);
+            FHE.allow(encryptedSecret, msg.sender);
+            FHE.allowThis(encryptedSecret);
+            vault.secret = encryptedSecret;
+            vault.cid = "";
+        } else {
+            vault.cid = _cid;
+            // secret remains uninitialized for off-chain
+        }
+
+        // ✅ FIX 4: Add to beneficiary tracking
+        _addToBeneficiaryList(_beneficiary, msg.sender, vaultId);
+
+        // ✅ FIX 5: Emit event
+        emit VaultCreated(
+            msg.sender, 
+            vaultId, 
+            _beneficiary, 
+            _heartbeat,
+            _payloadType,
+            _storageMode
+        );
     }
 
-    /// @notice Update the heartbeat duration.
-    /// @param _vaultId The vault ID to update.
-    /// @param _newHeartbeat New heartbeat duration.
+    // ========================= 
+    // VAULT MANAGEMENT
+    // ========================= 
     function setHeartbeat(uint256 _vaultId, uint256 _newHeartbeat) 
         external 
         nonReentrant
@@ -112,129 +226,150 @@ contract Zetter is ZamaEthereumConfig {
         validHeartbeat(_newHeartbeat) 
     {
         Vault storage vault = vaults[msg.sender][_vaultId];
-        
         if (vault.claimed) revert AlreadyClaimed();
         
         vault.heartbeat = _newHeartbeat;
-        vault.lastPing = block.timestamp; // Reset timer
+        vault.lastPing = block.timestamp;
         
         emit HeartbeatUpdated(msg.sender, _vaultId, _newHeartbeat);
     }
 
-    /// @notice Update the beneficiary address.
-    /// @param _vaultId The vault ID to update.
-    /// @param _newBeneficiary New beneficiary address.
     function setBeneficiary(uint256 _vaultId, address _newBeneficiary) 
         external 
         nonReentrant
         onlyVaultOwner(_vaultId) 
     {
-        require(_newBeneficiary != address(0), "Invalid beneficiary");
-        require(_newBeneficiary != msg.sender, "Cannot be own beneficiary");
+        if (_newBeneficiary == address(0)) revert InvalidBeneficiary();
+        if (_newBeneficiary == msg.sender) revert InvalidBeneficiary();
         
         Vault storage vault = vaults[msg.sender][_vaultId];
-        
         if (vault.claimed) revert AlreadyClaimed();
         
+        address oldBeneficiary = vault.beneficiary;
         vault.beneficiary = _newBeneficiary;
         
-        emit BeneficiaryUpdated(msg.sender, _vaultId, _newBeneficiary);
+        _updateBeneficiaryList(oldBeneficiary, _newBeneficiary, msg.sender, _vaultId);
+        
+        emit BeneficiaryUpdated(msg.sender, _vaultId, oldBeneficiary, _newBeneficiary);
     }
 
-    /// @notice Update the encrypted secret.
-    /// @param _vaultId The vault ID to update.
-    /// @param _newSecret The new encrypted secret.
-    /// @param inputProof The ZK proof for the input.
     function updateSecret(
         uint256 _vaultId,
         externalEuint256 _newSecret,
-        bytes calldata inputProof
+        bytes calldata _inputProof
     ) external nonReentrant onlyVaultOwner(_vaultId) {
         Vault storage vault = vaults[msg.sender][_vaultId];
         
         if (vault.claimed) revert AlreadyClaimed();
+        if (vault.storageMode != StorageMode.ONCHAIN_FHE) revert InvalidStorageMode();
+        if (vault.payloadType != PayloadType.TEXT) revert InvalidPayloadType();
 
-        euint256 encryptedSecret = FHE.fromExternal(_newSecret, inputProof);
-        
-        // Grant access to the owner
+        euint256 encryptedSecret = FHE.fromExternal(_newSecret, _inputProof);
         FHE.allow(encryptedSecret, msg.sender);
         FHE.allowThis(encryptedSecret);
         
         vault.secret = encryptedSecret;
-        vault.lastPing = block.timestamp; // Reset timer on secret update
+        vault.lastPing = block.timestamp;
         
         emit SecretUpdated(msg.sender, _vaultId);
     }
 
-    /// @notice Ping the switch to keep it alive.
-    /// @param _vaultId The vault ID to ping.
-    function ping(uint256 _vaultId) external nonReentrant onlyVaultOwner(_vaultId) {
+    function updateCID(
+        uint256 _vaultId,
+        string calldata _newCID
+    ) external nonReentrant onlyVaultOwner(_vaultId) {
         Vault storage vault = vaults[msg.sender][_vaultId];
         
         if (vault.claimed) revert AlreadyClaimed();
+        if (vault.storageMode != StorageMode.OFFCHAIN_IPFS) revert InvalidStorageMode();
+        if (bytes(_newCID).length == 0) revert MissingCID();
         
+        vault.cid = _newCID;
         vault.lastPing = block.timestamp;
         
+        emit CIDUpdated(msg.sender, _vaultId, _newCID);
+    }
+
+    function ping(uint256 _vaultId) 
+        external 
+        nonReentrant 
+        onlyVaultOwner(_vaultId) 
+    {
+        Vault storage vault = vaults[msg.sender][_vaultId];
+        if (vault.claimed) revert AlreadyClaimed();
+        
+        vault.lastPing = block.timestamp;
         emit Pinged(msg.sender, _vaultId, block.timestamp);
     }
 
-    /// @notice Claim the secret of a specific owner's vault.
-    /// @param _owner The address of the vault owner.
-    /// @param _vaultId The vault ID to claim.
-    function claim(address _owner, uint256 _vaultId) external nonReentrant {
+    // ========================= 
+    // CLAIMING - COMPLETE FUNCTION
+    // ========================= 
+    function claim(address _owner, uint256 _vaultId) 
+        external 
+        nonReentrant 
+    {
         Vault storage vault = vaults[_owner][_vaultId];
         
         if (!vault.exists) revert VaultNotFound();
         if (msg.sender != vault.beneficiary) revert NotAuthorized();
         if (vault.claimed) revert AlreadyClaimed();
         
-        // Check time condition: Current time > Last Ping + Heartbeat
+        // Check time condition
         if (block.timestamp <= vault.lastPing + vault.heartbeat) {
             revert NotClaimable();
         }
 
-        // Grant access to the beneficiary (caller)
-        FHE.allow(vault.secret, msg.sender);
+        // Grant FHE access if on-chain
+        if (vault.storageMode == StorageMode.ONCHAIN_FHE) {
+            FHE.allow(vault.secret, msg.sender);
+        }
         
         vault.claimed = true;
-        
         emit Claimed(_owner, _vaultId, msg.sender);
     }
 
-    /// @notice Delete a vault (only after it's been claimed or by owner if not claimed).
-    /// @param _vaultId The vault ID to delete.
-    function deleteVault(uint256 _vaultId) external nonReentrant onlyVaultOwner(_vaultId) {
+    function deleteVault(uint256 _vaultId) 
+        external 
+        nonReentrant 
+        onlyVaultOwner(_vaultId) 
+    {
         Vault storage vault = vaults[msg.sender][_vaultId];
         
-        // Owner can only delete if claimed
         if (!vault.claimed) {
             revert VaultStillActive();
         }
         
+        _removeFromBeneficiaryList(vault.beneficiary, msg.sender, _vaultId);
         delete vaults[msg.sender][_vaultId];
         
         emit VaultDeleted(msg.sender, _vaultId);
     }
 
-    // --- View Functions ---
-
-    /// @notice Check if a vault exists for an owner.
-    /// @param _owner The owner address.
-    /// @param _vaultId The vault ID.
-    function hasVault(address _owner, uint256 _vaultId) external view returns (bool) {
+    // ========================= 
+    // VIEW FUNCTIONS
+    // ========================= 
+    function hasVault(address _owner, uint256 _vaultId) 
+        external 
+        view 
+        returns (bool) 
+    {
         return vaults[_owner][_vaultId].exists;
     }
 
-    /// @notice Get public vault details (excluding secret).
-    /// @param _owner The owner address.
-    /// @param _vaultId The vault ID.
-    function getVaultDetails(address _owner, uint256 _vaultId) external view returns (
-        uint256 heartbeat, 
-        uint256 lastPing, 
-        address beneficiary, 
-        bool claimed,
-        bool isClaimable
-    ) {
+    function getVaultDetails(address _owner, uint256 _vaultId) 
+        external 
+        view 
+        returns (
+            uint256 heartbeat, 
+            uint256 lastPing, 
+            address beneficiary, 
+            bool claimed,
+            bool isClaimable,
+            PayloadType payloadType,
+            StorageMode storageMode
+        ) 
+    {
         Vault storage vault = vaults[_owner][_vaultId];
         if (!vault.exists) revert VaultNotFound();
         
@@ -245,14 +380,12 @@ contract Zetter is ZamaEthereumConfig {
             vault.lastPing, 
             vault.beneficiary, 
             vault.claimed,
-            isClaimable
+            isClaimable,
+            vault.payloadType,
+            vault.storageMode
         );
     }
 
-    /// @notice Get the time remaining until the vault becomes claimable.
-    /// @param _owner The owner address.
-    /// @param _vaultId The vault ID.
-    /// @return timeRemaining Seconds until claimable (0 if already claimable).
     function getTimeUntilClaimable(address _owner, uint256 _vaultId) 
         external 
         view 
@@ -270,31 +403,59 @@ contract Zetter is ZamaEthereumConfig {
         return claimableTime - block.timestamp;
     }
 
-    /// @notice Get the encrypted secret with proper access control.
-    /// @dev Only callable by owner or beneficiary (if claimable/claimed).
-    /// @param _owner The owner address.
-    /// @param _vaultId The vault ID.
-    function getSecret(address _owner, uint256 _vaultId) external view returns (euint256) {
-        Vault storage vault = vaults[_owner][_vaultId];
-        if (!vault.exists) revert VaultNotFound();
+    function getOwnerVaults(address _owner) 
+        external 
+        view 
+        returns (uint256[] memory vaultIds) 
+    {
+        uint256 count = vaultCount[_owner];
+        vaultIds = new uint256[](count);
         
-        bool isOwner = msg.sender == _owner;
-        bool isBeneficiary = msg.sender == vault.beneficiary;
-        bool isClaimableOrClaimed = vault.claimed || 
-            block.timestamp > vault.lastPing + vault.heartbeat;
-        
-        // Access control: Owner can always access, beneficiary only if claimable/claimed
-        if (!isOwner && !(isBeneficiary && isClaimableOrClaimed)) {
-            revert NotAuthorized();
+        for (uint256 i = 0; i < count; i++) {
+            vaultIds[i] = i;
         }
         
-        return vault.secret;
+        return vaultIds;
     }
 
-    /// @notice Check if a specific address can claim a vault.
-    /// @param _owner The owner address.
-    /// @param _vaultId The vault ID.
-    /// @param _claimer The address attempting to claim.
+    function getMyBeneficiaryVaults() 
+        external 
+        view 
+        returns (address[] memory owners, uint256[] memory vaultIds) 
+    {
+        VaultReference[] storage refs = beneficiaryVaults[msg.sender];
+        uint256 count = refs.length;
+        
+        owners = new address[](count);
+        vaultIds = new uint256[](count);
+        
+        for (uint256 i = 0; i < count; i++) {
+            owners[i] = refs[i].owner;
+            vaultIds[i] = refs[i].vaultId;
+        }
+        
+        return (owners, vaultIds);
+    }
+
+    function getBeneficiaryVaults(address _beneficiary) 
+        external 
+        view 
+        returns (address[] memory owners, uint256[] memory vaultIds) 
+    {
+        VaultReference[] storage refs = beneficiaryVaults[_beneficiary];
+        uint256 count = refs.length;
+        
+        owners = new address[](count);
+        vaultIds = new uint256[](count);
+        
+        for (uint256 i = 0; i < count; i++) {
+            owners[i] = refs[i].owner;
+            vaultIds[i] = refs[i].vaultId;
+        }
+        
+        return (owners, vaultIds);
+    }
+
     function canClaim(address _owner, uint256 _vaultId, address _claimer) 
         external 
         view 
@@ -310,17 +471,56 @@ contract Zetter is ZamaEthereumConfig {
         return true;
     }
 
-    /// @notice Get all vault IDs for an owner.
-    /// @param _owner The owner address.
-    /// @return vaultIds Array of vault IDs (includes deleted vaults, check exists).
-    function getOwnerVaults(address _owner) external view returns (uint256[] memory vaultIds) {
-        uint256 count = vaultCount[_owner];
-        vaultIds = new uint256[](count);
+    // ========================= 
+    // PROTECTED DATA ACCESS - FIXED
+    // ========================= 
+    
+    /// @notice ✅ FIX 6: Get encrypted secret with proper validation
+    function getSecret(address _owner, uint256 _vaultId) 
+        external 
+        view 
+        returns (euint256) 
+    {
+        Vault storage vault = vaults[_owner][_vaultId];
+        if (!vault.exists) revert VaultNotFound();
         
-        for (uint256 i = 0; i < count; i++) {
-            vaultIds[i] = i;
+        // ✅ CRITICAL FIX: Validate storage mode AND payload type
+        if (vault.storageMode != StorageMode.ONCHAIN_FHE) revert InvalidStorageMode();
+        if (vault.payloadType != PayloadType.TEXT) revert InvalidPayloadType();
+        
+        bool isOwner = msg.sender == _owner;
+        bool isBeneficiary = msg.sender == vault.beneficiary;
+        bool isClaimableOrClaimed = vault.claimed || 
+            block.timestamp > vault.lastPing + vault.heartbeat;
+        
+        if (!isOwner && !(isBeneficiary && isClaimableOrClaimed)) {
+            revert NotAuthorized();
         }
         
-        return vaultIds;
+        return vault.secret;
+    }
+
+    /// @notice ✅ FIX 7: Get IPFS CID with proper validation
+    function getCID(address _owner, uint256 _vaultId) 
+        external 
+        view 
+        returns (string memory) 
+    {
+        Vault storage vault = vaults[_owner][_vaultId];
+        if (!vault.exists) revert VaultNotFound();
+        
+        // ✅ CRITICAL FIX: Validate storage mode
+        if (vault.storageMode != StorageMode.OFFCHAIN_IPFS) revert InvalidStorageMode();
+        
+        bool isOwner = msg.sender == _owner;
+        bool isBeneficiary = msg.sender == vault.beneficiary;
+        bool isClaimableOrClaimed = vault.claimed || 
+            block.timestamp > vault.lastPing + vault.heartbeat;
+        
+        if (!isOwner && !(isBeneficiary && isClaimableOrClaimed)) {
+            revert NotAuthorized();
+        }
+        
+        return vault.cid;
     }
 }
