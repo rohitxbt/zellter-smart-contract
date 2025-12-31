@@ -32,8 +32,9 @@ contract Zetter is ZamaEthereumConfig {
         bool exists;
         PayloadType payloadType;
         StorageMode storageMode;
-        euint256 secret;  // Only for ONCHAIN_FHE + TEXT
+        euint256 secret;  // For ONCHAIN_FHE (content) or OFFCHAIN_IPFS (AES key)
         string cid;       // Only for OFFCHAIN_IPFS
+        string vaultName; // Optional user-friendly name
     }
 
     struct VaultReference {
@@ -68,6 +69,7 @@ contract Zetter is ZamaEthereumConfig {
     event SecretUpdated(address indexed owner, uint256 indexed vaultId);
     event CIDUpdated(address indexed owner, uint256 indexed vaultId, string newCID);
     event VaultDeleted(address indexed owner, uint256 indexed vaultId);
+    event VaultNamed(address indexed owner, uint256 indexed vaultId, string name);
 
     // ========================= 
     // ERRORS
@@ -171,6 +173,8 @@ contract Zetter is ZamaEthereumConfig {
         } else if (_storageMode == StorageMode.OFFCHAIN_IPFS) {
             // Must provide CID for off-chain
             if (bytes(_cid).length == 0) revert MissingCID();
+            // Must also provide FHE data for encrypted key handle
+            if (_inputProof.length == 0) revert MissingFHEData();
         } else {
             revert InvalidStorageMode();
         }
@@ -198,8 +202,13 @@ contract Zetter is ZamaEthereumConfig {
             vault.secret = encryptedSecret;
             vault.cid = "";
         } else {
+            // IPFS mode: Store encrypted AES key handle and grant permissions
+            euint256 encryptedSecret = FHE.fromExternal(_secret, _inputProof);
+            FHE.allow(encryptedSecret, msg.sender);      // Owner can decrypt
+            FHE.allow(encryptedSecret, _beneficiary);    // Beneficiary can decrypt
+            FHE.allowThis(encryptedSecret);
+            vault.secret = encryptedSecret;
             vault.cid = _cid;
-            // secret remains uninitialized for off-chain
         }
 
         // ✅ FIX 4: Add to beneficiary tracking
@@ -248,6 +257,9 @@ contract Zetter is ZamaEthereumConfig {
         address oldBeneficiary = vault.beneficiary;
         vault.beneficiary = _newBeneficiary;
         
+        // Grant FHE access to new beneficiary
+        FHE.allow(vault.secret, _newBeneficiary);
+        
         _updateBeneficiaryList(oldBeneficiary, _newBeneficiary, msg.sender, _vaultId);
         
         emit BeneficiaryUpdated(msg.sender, _vaultId, oldBeneficiary, _newBeneficiary);
@@ -288,6 +300,19 @@ contract Zetter is ZamaEthereumConfig {
         vault.lastPing = block.timestamp;
         
         emit CIDUpdated(msg.sender, _vaultId, _newCID);
+    }
+
+    function setVaultName(
+        uint256 _vaultId,
+        string calldata _name
+    ) external nonReentrant onlyVaultOwner(_vaultId) {
+        Vault storage vault = vaults[msg.sender][_vaultId];
+        
+        if (vault.claimed) revert AlreadyClaimed();
+        
+        vault.vaultName = _name;
+        
+        emit VaultNamed(msg.sender, _vaultId, _name);
     }
 
     function ping(uint256 _vaultId) 
@@ -475,7 +500,7 @@ contract Zetter is ZamaEthereumConfig {
     // PROTECTED DATA ACCESS - FIXED
     // ========================= 
     
-    /// @notice ✅ FIX 6: Get encrypted secret with proper validation
+    /// @notice Get encrypted secret (works for both ONCHAIN_FHE and OFFCHAIN_IPFS)
     function getSecret(address _owner, uint256 _vaultId) 
         external 
         view 
@@ -483,10 +508,6 @@ contract Zetter is ZamaEthereumConfig {
     {
         Vault storage vault = vaults[_owner][_vaultId];
         if (!vault.exists) revert VaultNotFound();
-        
-        // ✅ CRITICAL FIX: Validate storage mode AND payload type
-        if (vault.storageMode != StorageMode.ONCHAIN_FHE) revert InvalidStorageMode();
-        if (vault.payloadType != PayloadType.TEXT) revert InvalidPayloadType();
         
         bool isOwner = msg.sender == _owner;
         bool isBeneficiary = msg.sender == vault.beneficiary;
@@ -522,5 +543,17 @@ contract Zetter is ZamaEthereumConfig {
         }
         
         return vault.cid;
+    }
+
+    /// @notice Get vault name
+    function getVaultName(address _owner, uint256 _vaultId) 
+        external 
+        view 
+        returns (string memory) 
+    {
+        Vault storage vault = vaults[_owner][_vaultId];
+        if (!vault.exists) revert VaultNotFound();
+        
+        return vault.vaultName;
     }
 }
